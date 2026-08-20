@@ -1,0 +1,74 @@
+name: Publish to MCP Registry
+
+# agenthost is a *remote* MCP server: this repo's server.json only advertises the
+# public Streamable HTTP endpoint at https://agenthost.eu/mcp, so there is no
+# package artifact to build or upload — we just push the metadata to
+# registry.modelcontextprotocol.io.
+#
+# Authentication uses GitHub OIDC, which needs no secrets: the publish job proves
+# it runs under the AgenthostEU org and the registry grants the
+# io.github.AgenthostEU/* namespace that server.json publishes into. Because that
+# grant is namespace-wide, id-token: write is the only elevated permission and it
+# is scoped to the publish job alone.
+
+on:
+  push:
+    branches: [main] # validate server.json on every change to main
+    tags: ["v*"] # e.g. v0.1.0 — cut a release to publish
+  pull_request: # validate server.json in PRs
+  workflow_dispatch: # manual re-publish of the version currently in server.json
+
+concurrency:
+  group: publish-mcp-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Keep server.json schema-valid on every change so a broken registry entry is
+  # caught in review, not at release.
+  validate:
+    name: Validate server.json
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install mcp-publisher
+        run: |
+          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+      - run: ./mcp-publisher validate
+
+  publish:
+    name: Publish to MCP Registry
+    # Only a version tag or a manual dispatch actually publishes; PRs and plain
+    # pushes stop at validation above.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # required for GitHub OIDC authentication to the registry
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install mcp-publisher
+        run: |
+          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+
+      # On a version tag, make the published version follow the tag (v0.1.0 ->
+      # 0.1.0) so the git tag is the single source of truth. On workflow_dispatch
+      # there is no tag, so we publish server.json's version verbatim.
+      - name: Sync version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          jq --arg v "$VERSION" '.version = $v' server.json > server.tmp
+          mv server.tmp server.json
+          echo "server.json version set to $VERSION"
+
+      - name: Authenticate to MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to MCP Registry
+        run: ./mcp-publisher publish
