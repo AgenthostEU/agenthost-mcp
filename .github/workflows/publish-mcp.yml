@@ -5,11 +5,10 @@ name: Publish to MCP Registry
 # package artifact to build or upload — we just push the metadata to
 # registry.modelcontextprotocol.io.
 #
-# Authentication uses GitHub OIDC, which needs no secrets: the publish job proves
-# it runs under the AgenthostEU org and the registry grants the
-# io.github.AgenthostEU/* namespace that server.json publishes into. Because that
-# grant is namespace-wide, id-token: write is the only elevated permission and it
-# is scoped to the publish job alone.
+# Authentication uses DNS: the registry verifies a TXT record on the apex of
+# agenthost.eu and grants the reverse-DNS namespace eu.agenthost/* that
+# server.json publishes into. The signing key's private half is stored as the
+# MCP_PRIVATE_KEY secret; the matching public key lives in the DNS TXT record.
 
 on:
   push:
@@ -27,7 +26,7 @@ permissions:
 
 jobs:
   # Keep server.json schema-valid on every change so a broken registry entry is
-  # caught in review, not at release.
+  # caught in review, not at release. Validation needs no secrets.
   validate:
     name: Validate server.json
     runs-on: ubuntu-latest
@@ -45,9 +44,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: validate
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write # required for GitHub OIDC authentication to the registry
-      contents: read
+    # MCP_PRIVATE_KEY can publish (and overwrite) anything under eu.agenthost/*, so
+    # treat it as a high-value credential. For stronger protection, store it as a
+    # secret on a GitHub Environment named below and restrict that environment to
+    # this repo's default branch and release tags (and optionally a required
+    # reviewer). A plain repository secret of the same name also works.
+    environment: mcp-registry-publish
 
     steps:
       - uses: actions/checkout@v5
@@ -67,8 +69,10 @@ jobs:
           mv server.tmp server.json
           echo "server.json version set to $VERSION"
 
-      - name: Authenticate to MCP Registry (GitHub OIDC)
-        run: ./mcp-publisher login github-oidc
+      - name: Authenticate to MCP Registry (DNS)
+        run: ./mcp-publisher login dns --domain agenthost.eu --private-key "$MCP_PRIVATE_KEY"
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_PRIVATE_KEY }}
 
       - name: Publish to MCP Registry
         run: ./mcp-publisher publish
